@@ -1,6 +1,6 @@
 import * as api from './api.js';
 import * as o from './outils.js';
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // ---------- petits outils d'affichage ----------
 class Brut { constructor(s) { this.s = s; } }
@@ -32,7 +32,10 @@ const VIGNETTES = {
 };
 const vignette = (t) => new Brut(`<span class="mini" style="background:${VIGNETTES[t][0]}"><svg class="doc" viewBox="0 0 54 66" aria-hidden="true">${VIGNETTES[t][1]}</svg></span>`);
 let horloge;
-const dire = (t) => { $('#message').innerHTML = h`<div>${t}</div>`.s; clearTimeout(horloge); horloge = setTimeout(() => { $('#message').innerHTML = ''; }, 3500); };
+const dire = (t, annuler) => {
+  $('#message').innerHTML = h`<div>${t}${annuler && h`<button data-a="annuler">Annuler</button>`}</div>`.s; clearTimeout(horloge); horloge = setTimeout(() => { $('#message').innerHTML = ''; }, annuler ? 6000 : 3500);
+  if (annuler) brancher($('#message'), { annuler: async () => { $('#message').innerHTML = ''; await annuler(); } });
+};
 const PHRASES = {
   reseau: 'Pas de connexion internet. Rien n’est perdu.', invalid_credentials: 'E-mail ou mot de passe incorrect.', invitation_refusee: 'Cette invitation n’est pas valable pour cet e-mail.',
   mot_de_passe_court: 'Le mot de passe doit faire au moins 10 caractères.', mot_de_passe_faible: 'Ce mot de passe est trop facile à deviner.', compte_existant: 'Un compte existe déjà avec cet e-mail.',
@@ -49,6 +52,12 @@ function feuille(titre, contenu, actions = {}) {
   $('#dessus').innerHTML = h`<div class="voile" data-a="fermer"></div><section class="feuille" role="dialog" aria-modal="true" aria-label="${titre}"><div class="tete"><h1>${titre}</h1><button class="rond" data-a="fermer" aria-label="Fermer">${icone('fermer')}</button></div>${contenu}</section>`.s;
   $('#app').inert = true;
   brancher($('#dessus'), { fermer: () => { fermerFeuille(); avant?.isConnected && avant.focus({ preventScroll: true }); }, ...actions });
+  const z = $('.feuille'); let y0 = null, dy = 0;
+  z.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT' && $('[data-a=ok]', z)) { e.preventDefault(); $('[data-a=ok]', z).click(); } });
+  z.addEventListener('touchstart', (e) => { y0 = z.scrollTop > 0 || e.touches.length > 1 || e.target.closest('input,textarea,select') ? null : e.touches[0].clientY; dy = 0; }, { passive: true });
+  z.addEventListener('touchmove', (e) => { if (y0 === null) return; dy = Math.max(0, e.touches[0].clientY - y0); z.style.transition = 'none'; z.style.transform = dy > 6 ? `translateY(${dy}px)` : ''; }, { passive: true });
+  const lacher = () => { if (y0 === null) return; y0 = null; z.style.transition = ''; if (dy > 90) return $('.tete [data-a=fermer]', z).click(); z.style.transform = ''; };
+  z.addEventListener('touchend', lacher); z.addEventListener('touchcancel', () => { dy = 0; lacher(); });
 }
 const fermerFeuille = () => { $('#dessus').innerHTML = ''; $('#app').inert = false; };
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#dessus [data-a=fermer]')?.click(); });
@@ -63,17 +72,40 @@ function brancher(zone, actions) {
 // ---------- données ----------
 const COLONNES = 'id,statut,type,action,titre,organisme,date_document,date_echeance,preavis_nombre,preavis_unite,montant,devise,montant_periode,resume,incertains,note_date,autres_dates,rappels,lu_par_ia,cree_le,repete,dicte';
 let docs = [], taches = [], profil = null, ajoutEnCours = null, dernierEcran = 'taches', rechercheEnCours = '', tacheEnCours = '', faitesVisibles = false;
-async function charger() {
-  [docs, taches, [profil]] = await Promise.all([api.lireTable('documents', `select=${COLONNES}&order=cree_le.desc&limit=2000`), api.lireTable('taches', 'select=id,texte,faite_le,cree_le&order=cree_le.desc&limit=1000'), api.lireTable('profils', 'select=fuseau,consentement_ia')]);
-  ajoutEnCours = await o.reprendreAjout().catch(() => null);
-  if (ajoutEnCours && ajoutEnCours.user !== api.moi().id) { await o.oublierAjout(); ajoutEnCours = null; }
+// Dernière copie des listes sur ce téléphone, pour ouvrir l'app tout de suite et la lire sans réseau. Jamais les pages ni leur texte.
+let copieDu = null, enCharge = null, gestes = 0, horsLigne = false;
+const garderCopie = () => { if (!api.moi() || !profil || !copieDu) return; try { localStorage.setItem('copie', JSON.stringify({ user: api.moi().id, version: VERSION, le: copieDu, docs, taches, profil })); } catch { localStorage.removeItem('copie'); } };
+function lireCopie() {
+  let c = null; try { c = JSON.parse(localStorage.getItem('copie')); } catch { /* copie abîmée */ }
+  if (!c || c.user !== api.moi().id || c.version !== VERSION) return false;
+  ({ docs, taches, profil } = c); copieDu = c.le; return true;
+}
+async function ecrire(f) { gestes++; try { return await f(); } finally { gestes++; } } // une lecture commencée avant ne doit pas effacer ce geste
+const charger = () => enCharge ??= (async () => {
+  const qui = api.moi()?.id;
+  try {
+    for (let k = 0; k < 4; k++) {
+      const g = gestes, [a, b, [c]] = await Promise.all([api.lireTable('documents', `select=${COLONNES}&order=cree_le.desc&limit=2000`), api.lireTable('taches', 'select=id,texte,faite_le,cree_le&order=cree_le.desc&limit=1000'), api.lireTable('profils', 'select=fuseau,consentement_ia')]);
+      if (api.moi()?.id !== qui) throw new api.Erreur('connexion_requise'); // déconnecté entre-temps
+      if (g === gestes || !profil) { docs = a; taches = b; profil = c; break; }
+    }
+    horsLigne = false; copieDu = Date.now(); garderCopie();
+  } catch (e) { if (e.code === 'reseau') horsLigne = true; throw e; } finally { if (api.moi()?.id === qui) enCharge = null; }
   const f = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (profil && f && f !== profil.fuseau) api.modifier('profils', 'user_id=eq.' + api.moi().id, { fuseau: f }).then(() => { profil.fuseau = f; }).catch(() => {});
+})();
+async function reprise() {
+  ajoutEnCours = await o.reprendreAjout().catch(() => null);
+  if (ajoutEnCours && ajoutEnCours.user !== api.moi().id) { await o.oublierAjout(); ajoutEnCours = null; }
 }
-const remplacer = (d) => { const i = docs.findIndex((x) => x.id === d.id); i < 0 ? docs.unshift(d) : docs[i] = d; };
+const bandeReseau = () => horsLigne && h`<p class="horsligne" role="status">Pas de connexion. Copie ${o.ecart(new Date(copieDu).toLocaleDateString('sv-SE'), o.aujourdhui()) === 0 ? 'd’aujourd’hui' : 'du ' + o.dateCourte(new Date(copieDu).toLocaleDateString('sv-SE'))}, ${new Date(copieDu).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}.</p>`;
+// Chaque liste retrouve sa place au retour
+const places = {};
+const placer = (c, z = $('.defile')) => { z.scrollTop = places[c] || 0; z.addEventListener('scroll', () => { places[c] = z.scrollTop; }, { passive: true }); };
+const remplacer = (d) => { gestes++; const i = docs.findIndex((x) => x.id === d.id); i < 0 ? docs.unshift(d) : docs[i] = d; };
 const CHAMPS = ['type', 'action', 'titre', 'organisme', 'date_document', 'date_echeance', 'preavis_nombre', 'preavis_unite', 'montant', 'devise', 'montant_periode', 'resume', 'incertains', 'rappels', 'repete'];
 async function enregistrer(d, plus = {}) {
-  const [r] = await api.modifier('documents', `id=eq.${d.id}&select=${COLONNES}`, { ...Object.fromEntries(CHAMPS.map((c) => [c, d[c]])), ...plus });
+  const [r] = await ecrire(() => api.modifier('documents', `id=eq.${d.id}&select=${COLONNES}`, { ...Object.fromEntries(CHAMPS.map((c) => [c, d[c]])), ...plus }));
   if (!r) throw new api.Erreur('introuvable'); remplacer(r); return r;
 }
 
@@ -109,7 +141,9 @@ async function consentir(oui) { const v = oui ? new Date().toISOString() : null;
 
 // ---------- accueil ----------
 const nav = (ici) => h`<nav class="nav"><div><button class="onglet ${ici === 'taches' && 'ici'}" data-a="taches">${icone('coche')}À faire</button><button class="onglet ${ici === 'accueil' && 'ici'}" data-a="accueil">${icone('calendrier')}Échéances</button><button class="onglet ${ici === 'documents' && 'ici'}" data-a="documents">${icone('dossier')}Documents</button></div><button class="plus" data-a="ajouter" aria-label="Ajouter un document">${icone('plus')}</button></nav>`;
-const actionsNav = { taches: () => ecranTaches(), accueil: () => accueil(), documents: () => ecranDocuments(), ajouter: () => choisirSource(), ouvrir: (id) => detail(id), reglages: () => reglages() };
+const onglet = (c, f) => () => { if (dernierEcran === c) places[c] = 0; f(); }; // retoucher l'onglet remonte en haut
+const ouvrir = async (id) => { if (enCharge) await enCharge.catch(() => {}); return detail(id); };
+const actionsNav = { taches: onglet('taches', () => ecranTaches()), accueil: onglet('accueil', () => accueil()), documents: onglet('documents', () => ecranDocuments()), ajouter: () => choisirSource(), ouvrir, reglages: () => reglages() };
 const quandDit = (d, l = o.limite(d)) => l ? 'Le ' + o.dateLongue(l) + (d.repete ? ', chaque année' : '') : '';
 const sous = (d) => d.type === 'evenement' ? quandDit(d) || 'Sans date' : [d.titre, d.organisme].filter(Boolean).join(', ');
 const passe = (d) => d.action === 'garantie' || d.action === 'evenement'; // rien à rattraper une fois la date passée
@@ -124,12 +158,13 @@ function accueil() {
     const l = o.limite(un), n = o.ecart(t, l), payer = un.action === 'payer' && un.montant != null;
     grand = h`<section class="urgent ${o.etat(n)}"><button class="haut" data-a="ouvrir" data-v="${un.id}"><span class="etat">${o.etatTexte(n)}${payer && h`, le ${o.dateCourte(l)}`}</span><h2>${payer ? 'Payer ' + o.argent(un) : o.quoiFaire(un, l)}</h2><p>${sous(un)}</p></button>${!passe(un) && h`<button class="noir" data-a="fait" data-v="${un.id}">C’est fait</button>`}</section>`;
   }
-  rendre(h`<div class="defile"><div class="tete"><h1>Échéances</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div>
+  rendre(h`<div class="defile"><div class="tete"><h1>Échéances</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div>${bandeReseau()}
     ${ajoutEnCours && h`<div class="bandeau"><b>Ajout non terminé</b><p>${ajoutEnCours.pages.length} page${ajoutEnCours.pages.length > 1 && 's'} sur ce téléphone.</p><button class="noir" data-a="reprendre">Reprendre</button></div>`}
     ${brouillons.map(ligne)}
     ${grand}${un && bandeauRappels()}${reste.length > 0 && h`<h2 class="sous">Ensuite</h2>${reste.map(ligne)}`}
     ${!un && !brouillons.length && !ajoutEnCours && h`<div class="accueil-vide"><h2>${docs.length ? 'Rien à faire pour l’instant' : 'Un premier papier ?'}</h2><p>${docs.length ? 'Les prochaines échéances apparaîtront ici.' : 'Une facture, un contrat, un passeport. Une photo suffit.'}</p><button class="noir" data-a="ajouter">${icone('photo')}Ajouter un document</button></div>`}</div>${nav('accueil')}`,
   { ...actionsNav, fait: marquerFait, reprendre: () => ecranPages(ajoutEnCours), activer: activerRappels, plustard: () => { localStorage.setItem('rappels-plus-tard', String(Date.now())); accueil(); } });
+  placer('accueil');
 }
 // ---------- liste de tâches ----------
 const revenir = () => dernierEcran === 'documents' ? ecranDocuments() : dernierEcran === 'taches' ? ecranTaches() : accueil();
@@ -138,12 +173,13 @@ function ecranTaches() {
   const t = o.aujourdhui(), proches = docs.filter((d) => d.statut === 'actif' && o.limite(d) && o.ecart(t, o.limite(d)) <= 7 && !(passe(d) && o.limite(d) < t)).sort((a, b) => o.limite(a) < o.limite(b) ? -1 : 1);
   const brouillons = docs.filter((d) => d.statut === 'brouillon' && d.id !== ajoutEnCours?.id).length;
   const [un] = proches, n = un && o.ecart(t, o.limite(un));
-  rendre(h`<div class="defile"><div class="tete"><h1>À faire</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div>
-    ${un && h`<button class="rappel ${o.etat(n)}" data-a="accueil"><b>${o.etatTexte(n)}</b><span>${o.quoiFaire(un, o.limite(un))}${un.type !== 'evenement' && sous(un) && ' : ' + sous(un)}${proches.length > 1 && h`, et ${proches.length - 1} autre${proches.length > 2 && 's'}`}</span></button>`}
+  rendre(h`<div class="defile"><div class="tete"><h1>À faire</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div>${bandeReseau()}
+    ${un && h`<button class="rappel ${o.etat(n)}" data-a="${proches.length > 1 ? 'accueil' : 'ouvrir'}" data-v="${un.id}"><b>${o.etatTexte(n)}</b><span>${o.quoiFaire(un, o.limite(un))}${un.type !== 'evenement' && sous(un) && ' : ' + sous(un)}${proches.length > 1 && h`, et ${proches.length - 1} autre${proches.length > 2 && 's'}`}</span></button>`}
     ${ajoutEnCours && h`<button class="rappel proche" data-a="reprendre"><b>Ajout non terminé</b><span>Reprendre le document</span></button>`}
     ${brouillons > 0 && h`<button class="rappel proche" data-a="accueil"><b>À vérifier</b><span>${brouillons} document${brouillons > 1 && 's'}</span></button>`}
+    ${!un && pushPossible() && Notification.permission === 'default' && docs.some((d) => d.statut === 'actif' && o.limite(d) >= t) && Date.now() - +(localStorage.getItem('rappels-plus-tard') || 0) > 7 * 864e5 && (installee || !iphone) && h`<button class="rappel neutre" data-a="activer"><b>Activer les rappels</b><span>Pour être prévenu avant chaque échéance</span></button>`}
     <form class="saisie"><input id="tache" maxlength="200" enterkeyhint="done" autocomplete="off" placeholder="Ajouter une tâche" aria-label="Ajouter une tâche" value="${tacheEnCours}"><button class="noir" ${!tacheEnCours && new Brut('hidden')}>Ajouter</button></form>
-    <div id="taches"></div></div>${nav('taches')}`, { ...actionsNav, reprendre: () => ecranPages(ajoutEnCours) });
+    <div id="taches"></div></div>${nav('taches')}`, { ...actionsNav, reprendre: () => ecranPages(ajoutEnCours), activer: activerRappels });
   const champ = $('#tache'), bouton = $('.saisie button');
   const suivre = () => { tacheEnCours = champ.value; bouton.hidden = !tacheEnCours.trim(); };
   champ.addEventListener('input', suivre);
@@ -152,10 +188,10 @@ function ecranTaches() {
     e.preventDefault(); const texte = champ.value.trim(); if (!texte) return;
     const x = { id: crypto.randomUUID(), texte, faite_le: null, cree_le: new Date().toISOString() };
     taches.unshift(x); champ.value = ''; suivre(); montrerTaches();
-    try { await api.ajouter('taches', { id: x.id, texte }, 'id'); }
+    try { await ecrire(() => api.ajouter('taches', { id: x.id, texte }, 'id')); }
     catch (err) { taches = taches.filter((y) => y.id !== x.id); if (!tacheEnCours) { tacheEnCours = texte; if ($('#tache')) { $('#tache').value = texte; $('.saisie button').hidden = false; } } montrerTaches(); dire(phrase(err)); }
   });
-  montrerTaches();
+  montrerTaches(); placer('taches');
 }
 function montrerTaches() {
   const z = $('#taches'); if (!z) return;
@@ -167,24 +203,41 @@ function montrerTaches() {
     voir: () => { faitesVisibles = !faitesVisibles; montrerTaches(); },
     cocher: async (id) => {
       const x = taches.find((y) => y.id === id), avant = x.faite_le; x.faite_le = avant ? null : new Date().toISOString(); montrerTaches();
-      try { await api.modifier('taches', 'id=eq.' + id, { faite_le: x.faite_le }); } catch (e) { x.faite_le = avant; montrerTaches(); throw e; }
+      try { await ecrire(() => api.modifier('taches', 'id=eq.' + id, { faite_le: x.faite_le })); } catch (e) { x.faite_le = avant; montrerTaches(); throw e; }
     },
     editer: (id) => {
       const x = taches.find((y) => y.id === id);
-      feuille('Tâche', h`<label class="champ"><span>Texte</span><textarea id="v" maxlength="200">${x.texte}</textarea></label><button class="noir" data-a="ok">Enregistrer</button><button class="second rouge" data-a="oter">Supprimer</button>`, {
-        ok: async () => { const texte = $('#v').value.replace(/\s+/g, ' ').trim(); if (!texte) return dire('Écrire quelque chose'); await api.modifier('taches', 'id=eq.' + id, { texte }); x.texte = texte; fermerFeuille(); montrerTaches(); },
-        oter: async () => { await api.supprimer('taches', 'id=eq.' + id); taches = taches.filter((y) => y.id !== id); fermerFeuille(); montrerTaches(); dire('Tâche supprimée'); }
+      feuille('Tâche', h`<label class="champ"><span>Texte</span><textarea id="v" maxlength="200">${x.texte}</textarea></label><button class="noir" data-a="ok">Enregistrer</button><button class="second" data-a="dater">${icone('calendrier')}Mettre une date</button><button class="second rouge" data-a="oter">Supprimer</button>`, {
+        dater: () => daterTache(x, $('#v').value.replace(/\s+/g, ' ').trim() || x.texte),
+        ok: async () => { const texte = $('#v').value.replace(/\s+/g, ' ').trim(); if (!texte) return dire('Écrire quelque chose'); await ecrire(() => api.modifier('taches', 'id=eq.' + id, { texte })); x.texte = texte; fermerFeuille(); montrerTaches(); },
+        oter: async () => { await oterTache(id); fermerFeuille(); montrerTaches(); dire('Tâche supprimée', () => remettreTache(x)); }
       });
     },
     vider: () => feuille('Effacer', h`<p>Effacer pour de bon ${faites.length > 1 ? `les ${faites.length} tâches faites` : 'la tâche faite'} ?</p><button class="noir" data-a="oui">Effacer</button><button class="second" data-a="fermer">Annuler</button>`, {
-      oui: async () => { await api.supprimer('taches', `id=in.(${faites.map((y) => y.id)})`); const ids = new Set(faites.map((y) => y.id)); taches = taches.filter((y) => !ids.has(y.id)); fermerFeuille(); montrerTaches(); }
+      oui: async () => { await ecrire(() => api.supprimer('taches', `id=in.(${faites.map((y) => y.id)})`)); const ids = new Set(faites.map((y) => y.id)); taches = taches.filter((y) => !ids.has(y.id)); fermerFeuille(); montrerTaches(); }
     })
   });
 }
+const oterTache = async (id) => { await ecrire(() => api.supprimer('taches', 'id=eq.' + id)); taches = taches.filter((y) => y.id !== id); };
+async function remettreTache(x) { await ecrire(() => api.ajouter('taches', x, 'id')); if (!taches.some((y) => y.id === x.id)) taches = [...taches, x].sort((a, b) => a.cree_le < b.cree_le ? 1 : -1); montrerTaches(); }
+// Une tâche datée devient une échéance, avec ses rappels. Sans IA.
+function daterTache(x, texte) {
+  const id = crypto.randomUUID(), dans = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString('sv-SE'); };
+  feuille('Quel jour ?', h`<div class="options">${[[1, 'Demain'], [3, 'Dans 3 jours'], [7, 'Dans une semaine']].map(([n, t]) => h`<button class="option" data-a="prendre" data-v="${dans(n)}">${t}</button>`)}</div><label class="champ"><span>Date</span><input id="v" type="date" min="${o.aujourdhui()}" value="${dans(1)}"></label><p>La tâche passe dans Échéances. Rappels : 7 jours avant, la veille et le jour même.</p><button class="noir" data-a="ok">Mettre cette date</button>`, {
+    prendre: (v) => { $('#v').value = v; },
+    ok: async () => {
+      const v = $('#v').value; if (!v || v < o.aujourdhui()) return dire('Choisir une date à venir');
+      await ecrire(() => api.ajouter('documents', { id, type: 'evenement', action: 'echeance', titre: texte.slice(0, 120), texte, date_echeance: v, rappels: [7, 1, 0], statut: 'actif', dicte: true }, 'id'));
+      const [d] = await api.lireTable('documents', `id=eq.${id}&select=${COLONNES}`); remplacer(d); await oterTache(x.id);
+      ecranTaches(); dire('Noté pour le ' + o.dateCourte(v), async () => { await remettreTache(x); await ecrire(() => api.supprimer('documents', 'id=eq.' + id)); docs = docs.filter((y) => y.id !== id); revenir(); });
+    }
+  });
+}
 async function marquerFait(id) {
-  const e = docs.find((d) => d.id === id);
-  if (e.repete) { await enregistrer({ ...e, date_echeance: o.moinsMois(e.date_echeance, -12) }, { statut: 'actif' }); dire('Noté. Prochaine fois : ' + o.dateLongue(o.moinsMois(e.date_echeance, -12))); return accueil(); }
-  await enregistrer(docs.find((d) => d.id === id), { statut: 'fait' }); dire('C’est noté'); accueil(); }
+  const e = docs.find((d) => d.id === id), annuler = async () => { await enregistrer(e, { statut: 'actif' }); revenir(); };
+  if (e.repete) { await enregistrer({ ...e, date_echeance: o.moinsMois(e.date_echeance, -12) }, { statut: 'actif' }); dire('Noté. Prochaine fois : ' + o.dateLongue(o.moinsMois(e.date_echeance, -12)), annuler); return accueil(); }
+  await enregistrer(e, { statut: 'fait' }); dire('C’est noté', annuler); accueil();
+}
 
 // ---------- notifications ----------
 const pushPossible = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -206,17 +259,16 @@ async function abonner() {
 async function activerRappels() {
   if (!pushPossible()) return dire('Les notifications marchent une fois l’app installée.');
   const p = await Notification.requestPermission();
-  if (p !== 'granted') { dire('Notifications refusées. Elles se réactivent dans les réglages du téléphone.'); return dernierEcran === 'reglages' ? reglages() : accueil(); }
-  await abonner(); dire('Rappels activés'); dernierEcran === 'reglages' ? reglages() : accueil();
+  if (p !== 'granted') { dire('Notifications refusées. Elles se réactivent dans les réglages du téléphone.'); return dernierEcran === 'reglages' ? reglages() : revenir(); }
+  await abonner(); dire('Rappels activés'); dernierEcran === 'reglages' ? reglages() : revenir();
 }
 
 // ---------- ajout ----------
 const MAX = 15 * 1024 * 1024;
 function choisirSource(suite) {
-  feuille('Ajouter', h`<button class="photo" data-a="photo">${icone('photo')}<span><b>Prendre en photo</b><span>${suite ? 'La page suivante' : 'Une ou plusieurs pages'}</span></span></button><div class="duo"><button data-a="image">${icone('image')}Image</button><button data-a="pdf">${icone('pdf')}PDF</button></div>
-    ${!suite && h`<button class="dicter" data-a="dicter">${icone('micro')}<span><b>Dicter</b><span>« 15 décembre, anniversaire de Michel »</span></span></button>`}
+  feuille('Ajouter', h`<button class="photo" data-a="photo">${icone('photo')}<span><b>Prendre en photo</b><span>${suite ? 'La page suivante' : 'Une ou plusieurs pages'}</span></span></button><div class="duo ${!suite && 'quatre'}"><button data-a="image">${icone('image')}Image</button><button data-a="pdf">${icone('pdf')}PDF</button>${!suite && h`<button data-a="dicter">${icone('micro')}<span>Dicter<small>Avec une date</small></span></button><button data-a="tache">${icone('coche')}<span>Tâche<small>Sans date</small></span></button>`}</div>
     <input type="file" id="f-photo" accept="image/*" capture="environment" hidden><input type="file" id="f-image" accept="image/*" multiple hidden><input type="file" id="f-pdf" accept="application/pdf" hidden>`,
-  { dicter: () => profil?.consentement_ia ? dicter() : explication(() => { accueil(); if (profil.consentement_ia) dicter(); }), photo: () => $('#f-photo').click(), image: () => $('#f-image').click(), pdf: () => $('#f-pdf').click() });
+  { tache: () => { ecranTaches(); places.taches = 0; $('.defile').scrollTop = 0; $('#tache').focus(); }, dicter: () => profil?.consentement_ia ? dicter() : explication(() => { accueil(); if (profil.consentement_ia) dicter(); }), photo: () => $('#f-photo').click(), image: () => $('#f-image').click(), pdf: () => $('#f-pdf').click() });
   $('#dessus').querySelectorAll('input[type=file]').forEach((i) => i.addEventListener('change', () => i.files.length && recevoir([...i.files], suite)));
 }
 const Ecoute = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -262,7 +314,7 @@ async function recevoir(fichiers, suite) {
   ajoutEnCours = a; await o.garderAjout(a).catch(() => {}); ecranPages(a);
 }
 async function jeter(a) {
-  if (a.cree) { await api.supprimerFichiers(a.pages.map((p) => chemin(a, p))); await api.supprimer('documents', 'id=eq.' + a.id); docs = docs.filter((d) => d.id !== a.id); }
+  if (a.cree) { await api.supprimerFichiers(a.pages.map((p) => chemin(a, p))); await ecrire(() => api.supprimer('documents', 'id=eq.' + a.id)); docs = docs.filter((d) => d.id !== a.id); }
   await o.oublierAjout().catch(() => {}); ajoutEnCours = null;
 }
 const adresses = []; const adresse = (b) => { const u = URL.createObjectURL(b); adresses.push(u); return u; };
@@ -341,7 +393,7 @@ async function detail(id, { lisible = true, locales } = {}) {
       sansdate: () => { sansDate = true; dessiner(); },
       valider: async () => { await enregistrer(d, { statut: 'actif' }); dire(d.dicte ? 'C’est noté' : 'Document rangé'); accueil(); },
       fait: () => marquerFait(d.id), refaire: async () => { Object.assign(d, await enregistrer(d, { statut: 'actif' })); dessiner(); },
-      fermer: () => neuf ? feuille('Fermer', h`<p>Ce document n’est pas validé. Aucun rappel ne sera créé.</p><button class="noir" data-a="garder">Finir plus tard</button><button class="second rouge" data-a="jeter">Supprimer</button>`, { garder: async () => { await enregistrer(d); accueil(); }, jeter: () => effacer(d, pages) }) : dernierEcran === 'documents' ? ecranDocuments() : accueil(),
+      fermer: () => neuf ? feuille('Fermer', h`<p>Ce document n’est pas validé. Aucun rappel ne sera créé.</p><button class="noir" data-a="garder">Finir plus tard</button><button class="second rouge" data-a="jeter">Supprimer</button>`, { garder: async () => { await enregistrer(d); accueil(); }, jeter: () => effacer(d, pages) }) : revenir(),
       agenda: () => partager(new File([o.calendrier(d)], 'echeance.ics', { type: 'text/calendar' })),
       renouveler: () => feuille('Renouveler', h`<label class="champ"><span>Nouvelle échéance</span><input type="date" id="v" value="${o.moinsMois(d.date_echeance, -12)}"></label><button class="noir" data-a="ok">Renouveler</button>`, { ok: async () => { const v = $('#v').value; if (!v || v <= d.date_echeance) return dire('Choisir une date plus lointaine'); d.date_echeance = v; d.incertains = d.incertains.filter((x) => x !== 'date_echeance'); fermerFeuille(); Object.assign(d, await enregistrer(d, { statut: 'actif' })); dire('Échéance renouvelée'); dessiner(); } }),
       supprimer: () => feuille('Supprimer ?', h`<p>${d.dicte ? 'Ce sera effacé pour de bon.' : 'Le document et ses pages seront effacés pour de bon.'}</p><button class="noir" data-a="oui">Supprimer</button><button class="second" data-a="fermer">Annuler</button>`, { oui: () => effacer(d, pages) })
@@ -354,7 +406,7 @@ async function detail(id, { lisible = true, locales } = {}) {
   if (locales || d.dicte) return;
   try { pages = await api.lireTable('pages', `document_id=eq.${id}&order=position&select=chemin,mime`); urls = await api.liens(pages.slice(0, 1).map((p) => p.chemin)); if ($('.page-doc') && !$('#dessus').innerHTML) dessiner(); } catch (e) { dire(phrase(e)); }
 }
-async function effacer(d, pages) { await api.supprimerFichiers(pages.map((p) => p.chemin)); await api.supprimer('documents', 'id=eq.' + d.id); docs = docs.filter((x) => x.id !== d.id); dire(d.dicte ? 'Supprimé' : 'Document supprimé'); dernierEcran === 'documents' ? ecranDocuments() : accueil(); }
+async function effacer(d, pages) { await api.supprimerFichiers(pages.map((p) => p.chemin)); await ecrire(() => api.supprimer('documents', 'id=eq.' + d.id)); docs = docs.filter((x) => x.id !== d.id); dire(d.dicte ? 'Supprimé' : 'Document supprimé'); revenir(); }
 async function visionneuse(pages) {
   if (!pages.length) return;
   const u = await api.liens(pages.map((p) => p.chemin));
@@ -380,6 +432,7 @@ function editer(d, c, fini) {
     rappels: () => { const pris = new Set(d.rappels); feuille('Rappels', h`<p>Prévenir combien de temps avant ?</p><div class="options">${[...new Set([180, 90, 60, 30, 14, 7, 3, 1, 0, ...d.rappels])].sort((a, b) => b - a).map((j) => h`<button class="option" data-a="jour" data-v="${j}" aria-pressed="${pris.has(j)}">${j === 0 ? 'Le jour même' : j >= 60 && j % 30 === 0 ? j / 30 + ' mois' : j + (j > 1 ? ' jours' : ' jour')}</button>`)}</div>${ok}`, { jour: (v, e) => { const j = +v; if (pris.has(j)) pris.delete(j); else if (pris.size >= 8) return dire('8 rappels au maximum'); else pris.add(j); e.currentTarget?.setAttribute('aria-pressed', pris.has(j)); $(`[data-v="${v}"]`, $('#dessus')).setAttribute('aria-pressed', pris.has(j)); }, ok: () => { d.rappels = [...pris].sort((a, b) => b - a); return ferme('rappels'); } }); }
   };
   F[c]();
+  if (['titre', 'organisme', 'montant'].includes(c)) { const v = $('#v'); v.focus(); v.setSelectionRange(v.value.length, v.value.length); }
 }
 async function partager(fichier) {
   if (navigator.canShare?.({ files: [fichier] })) { try { return await navigator.share({ files: [fichier] }); } catch (e) { if (e.name === 'AbortError') return; } }
@@ -389,17 +442,18 @@ async function partager(fichier) {
 // ---------- documents et recherche ----------
 function ecranDocuments() {
   dernierEcran = 'documents'; fermerFeuille();
-  rendre(h`<div class="defile"><div class="tete"><h1>Documents</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div><input class="recherche" type="search" enterkeyhint="search" placeholder="Chercher un mot" aria-label="Chercher un mot" value="${rechercheEnCours}"><div id="liste"></div></div>${nav('documents')}`, actionsNav);
+  rendre(h`<div class="defile"><div class="tete"><h1>Documents</h1><button class="rond" data-a="reglages" aria-label="Réglages">${icone('reglages')}</button></div>${bandeReseau()}<input class="recherche" type="search" enterkeyhint="search" placeholder="Chercher un mot" aria-label="Chercher un mot" value="${rechercheEnCours}"><div id="liste"></div></div>${nav('documents')}`, actionsNav);
   let attente, tour = 0;
   const montrer = (l, q) => { const z = $('#liste'); if (!z) return; z.innerHTML = (l.length ? h`${l.map(ligne)}` : h`<p style="color:var(--gris);padding:24px 0">${q ? 'Aucun document avec ce mot.' : 'Aucun document pour l’instant.'}</p>`).s; brancher(z, actionsNav); };
   const chercher = async () => { const q = rechercheEnCours = $('.recherche').value.trim(), moi = ++tour; if (!q) return montrer(docs); try { const l = await api.rpc('chercher', { q }, 'select=' + COLONNES); if (moi === tour) montrer(l, q); } catch (e) { dire(phrase(e)); } };
   $('.recherche').addEventListener('input', () => { clearTimeout(attente); attente = setTimeout(chercher, 250); });
-  montrer(docs); if (rechercheEnCours) chercher();
+  montrer(docs); placer('documents'); if (rechercheEnCours) chercher();
 }
 
 // ---------- réglages ----------
+let avantReglages = 'taches';
 function reglages() {
-  const avant = dernierEcran; dernierEcran = 'reglages'; fermerFeuille();
+  const avant = dernierEcran === 'reglages' ? avantReglages : dernierEcran; avantReglages = avant; dernierEcran = 'reglages'; fermerFeuille();
   const actifs = pushPossible() && Notification.permission === 'granted';
   rendre(h`<div class="defile sansnav"><div class="tete"><h1>Réglages</h1><button class="rond" data-a="fermer" aria-label="Fermer">${icone('fermer')}</button></div>
     <button class="reglage" data-a="rappels">Notifications<span>${actifs ? 'Activées' : 'Activer'}</span></button>
@@ -413,7 +467,7 @@ function reglages() {
     supprimer: () => feuille('Supprimer mon compte', h`<p>Le compte, tous les documents, toutes les tâches et tous les rappels seront effacés pour de bon. Penser à exporter avant.</p><label class="champ"><span>Mot de passe, pour confirmer</span><input id="v" type="password" autocomplete="current-password"></label><button class="noir" data-a="oui" style="background:var(--retard)">Tout supprimer</button><button class="second" data-a="fermer">Annuler</button>`, { oui: async () => { await api.connexion(api.moi().email, $('#v').value); await quitterPush(); await api.fonction('supprimer-compte'); await o.oublierAjout().catch(() => {}); api.oublierSession(); localStorage.clear(); vider(); porte(false, ''); dire('Compte supprimé'); } })
   });
 }
-const vider = () => { docs = []; taches = []; tacheEnCours = ''; faitesVisibles = false; dernierEcran = 'taches'; profil = null; ajoutEnCours = null; rechercheEnCours = ''; purger(); };
+const vider = () => { localStorage.removeItem('copie'); copieDu = enCharge = null; horsLigne = false; for (const c in places) delete places[c]; docs = []; taches = []; tacheEnCours = ''; faitesVisibles = false; dernierEcran = 'taches'; profil = null; ajoutEnCours = null; rechercheEnCours = ''; purger(); };
 async function quitterPush() { try { const r = await navigator.serviceWorker.getRegistration(), s = await r?.pushManager.getSubscription(); if (s) { await api.rpc('push_retirer', { p_endpoint: s.endpoint }).catch(() => {}); await s.unsubscribe(); } } catch { /* rien à retirer */ } }
 async function exporter() {
   dire('Préparation de l’export');
@@ -434,15 +488,25 @@ async function miseAJour() {
 // ---------- démarrage ----------
 async function demarrer() {
   if (!api.moi()) return porte();
-  rendre(h`<div class="defile"><div class="tete"><h1>À faire</h1></div></div>`);
-  try { await charger(); } catch (e) {
+  const vite = lireCopie(), montre = vite && !location.hash && (profil.consentement_ia || localStorage.getItem(cleChoix()));
+  if (vite) await reprise();
+  montre ? ecranTaches() : rendre(h`<div class="defile"><div class="tete"><h1>À faire</h1></div></div>`);
+  try { await charger(); if (!vite) await reprise(); } catch (e) {
     if (!api.moi()) return;
+    if (vite) { history.replaceState(null, '', './'); return montre ? rafraichir() : ecranTaches(); }
     return rendre(h`<div class="attente arret"><h1>Impossible de charger</h1><p>${phrase(e)}</p><button class="noir" data-a="re">Réessayer</button></div>`, { re: demarrer });
   }
   if (pushPossible() && Notification.permission === 'granted') abonner().catch(() => {});
   const vise = new URLSearchParams(location.hash.slice(1)).get('d'); if (location.hash) history.replaceState(null, '', './');
   if (!profil.consentement_ia && !localStorage.getItem(cleChoix())) return explication(ecranTaches);
-  vise && docs.some((d) => d.id === vise) ? detail(vise) : ecranTaches();
+  if (vise && docs.some((d) => d.id === vise)) return detail(vise);
+  montre ? rafraichir() : ecranTaches();
+}
+// Montre les nouvelles données sans déranger : ni pendant une saisie, ni par-dessus un panneau ou un document
+function rafraichir() {
+  if (!$('.nav') || $('#dessus').innerHTML) return false;
+  if (document.activeElement?.id === 'tache') montrerTaches(); else if (!document.activeElement?.matches?.('.recherche')) revenir();
+  return true;
 }
 api.quandDeconnecte(() => { vider(); porte(false, 'Il faut se reconnecter.'); });
 if ('serviceWorker' in navigator) {
@@ -454,9 +518,12 @@ const vv = window.visualViewport;
 const clavier = () => document.documentElement.style.setProperty('--clavier', Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop)) + 'px');
 vv?.addEventListener('resize', clavier); vv?.addEventListener('scroll', clavier);
 let jour = o.aujourdhui();
-document.addEventListener('visibilitychange', async () => { // nouveau jour ou retour dans l'app
-  if (document.hidden || !api.moi() || $('#dessus').innerHTML || !$('.nav')) return;
-  try { await charger(); } catch { if (jour === o.aujourdhui()) return; }
-  jour = o.aujourdhui(); if ($('.nav') && !$('#dessus').innerHTML) revenir();
-});
+const revoir = async () => { // nouveau jour, retour dans l'app ou retour du réseau
+  if (document.hidden || !api.moi() || !profil || $('#dessus').innerHTML || !$('.nav')) return;
+  const avant = horsLigne;
+  try { await charger(); } catch { if (jour === o.aujourdhui() && avant === horsLigne) return; }
+  jour = o.aujourdhui(); rafraichir();
+};
+document.addEventListener('visibilitychange', () => document.hidden ? garderCopie() : revoir());
+window.addEventListener('online', revoir);
 demarrer();

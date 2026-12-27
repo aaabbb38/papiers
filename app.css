@@ -158,3 +158,11 @@ input[type=date]{display:block;min-width:0;text-align:left}input::-webkit-date-a
 .rien{color:var(--gris);padding:18px 0}
 .rappel{display:block;width:100%;border-radius:20px;padding:13px 18px;margin-bottom:14px;background:var(--proche-fond)}.rappel b{display:block;color:var(--proche);font-weight:600;font-size:16px}.rappel span{overflow-wrap:anywhere}
 .rappel.retard{background:var(--retard-fond)}.rappel.retard b{color:var(--retard)}
+
+/* confort */
+.feuille{padding-top:26px;transition:bottom .15s,transform .18s}.feuille::before{content:"";position:absolute;top:9px;left:50%;width:38px;height:5px;margin-left:-19px;border-radius:9px;background:#d3d6d7}
+.duo.quatre button{height:104px;padding:16px 18px}.duo small{display:block;color:var(--gris);font-weight:400;font-size:14px}.duo.quatre{--fondicone:var(--clair)}
+.rappel.neutre{background:var(--clair)}.rappel.neutre b{color:var(--noir)}.rappel.neutre span{color:var(--gris)}
+.horsligne{color:var(--gris);font-size:15px;margin:-10px 0 14px}
+#message button{pointer-events:auto;color:#fff;font-weight:600;text-decoration:underline;text-underline-offset:3px;min-height:44px;margin:-12px -8px -12px 10px;padding:0 8px}
+button:active{opacity:.62}
