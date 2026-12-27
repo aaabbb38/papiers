@@ -145,3 +145,16 @@ input[type=date]{display:block;min-width:0;text-align:left}input::-webkit-date-a
 .dicter{display:flex;align-items:center;gap:14px;width:100%;margin-top:10px;background:var(--clair);border-radius:24px;padding:16px 18px;min-height:72px}.dicter b{display:block;font-size:18px;font-weight:600}.dicter span span{color:var(--gris);font-size:15px}.dicter svg{width:28px;height:28px;flex:none}
 .feuille{bottom:var(--clavier,0px);transition:bottom .15s}
 .page-doc.dit .fond,.dit~.flot[aria-label^=Agrandir]{display:none}.page-doc.dit .pan{margin-top:0;padding-top:calc(var(--haut) + 74px)}.page-doc.dit .pan h2{font-size:36px}
+
+/* trois onglets et liste de tâches */
+.nav{gap:10px}.nav>div{flex:1;min-width:0}.onglet{flex:1 1 auto;flex-direction:column;justify-content:center;gap:2px;min-height:56px;padding:0 8px;font-size:13px}
+.saisie{display:flex;gap:8px;margin-bottom:10px}.saisie input{flex:1;min-width:0}.saisie .noir{width:auto;min-height:56px;padding:0 20px;font-size:17px;border-radius:18px;flex:none}
+.tache{display:flex;align-items:flex-start;min-height:56px}
+.case{width:48px;height:56px;margin-left:-10px;display:grid;place-items:center;flex:none}.case i{width:28px;height:28px;border-radius:50%;border:2.4px solid #858a8f;display:grid;place-items:center;color:#fff}
+.case[aria-checked=true] i{background:var(--noir);border-color:var(--noir)}.case svg{width:20px;height:20px;stroke-width:2.8}
+.mots{flex:1;min-width:0;min-height:56px;padding:15px 0 15px 4px;font-size:18px;overflow-wrap:anywhere}
+.faite .mots{color:var(--gris);text-decoration:line-through}
+.faites{min-height:52px;font-weight:600;color:var(--gris);margin-top:14px;display:block}
+.rien{color:var(--gris);padding:18px 0}
+.rappel{display:block;width:100%;border-radius:20px;padding:13px 18px;margin-bottom:14px;background:var(--proche-fond)}.rappel b{display:block;color:var(--proche);font-weight:600;font-size:16px}.rappel span{overflow-wrap:anywhere}
+.rappel.retard{background:var(--retard-fond)}.rappel.retard b{color:var(--retard)}
